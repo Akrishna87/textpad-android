@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.TextPad.Base" parent="android:Theme.Material.NoActionBar" />
+</resources>
