@@ -1,5 +1,6 @@
 package app.textpad
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
@@ -20,7 +21,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         super.onCreate(savedInstanceState)
-        if (savedInstanceState == null) handleIntent(intent)
+        // An "Open with" window shows its file; every other start picks up an unsaved note, if any.
+        if (savedInstanceState != null || !handleIntent(intent)) vm.restoreDraft()
         setContent {
             val dark = isDark(vm.settings.theme)
             DisposableEffect(dark) {
@@ -37,10 +39,12 @@ class MainActivity : ComponentActivity() {
         handleIntent(intent)
     }
 
-    private fun handleIntent(i: Intent?) {
-        if (i?.action == Intent.ACTION_VIEW || i?.action == Intent.ACTION_EDIT) {
-            i.data?.let { vm.open(it, asReader = i.action == Intent.ACTION_VIEW) }
-        }
+    private fun handleIntent(i: Intent?): Boolean {
+        if (i?.action != Intent.ACTION_VIEW && i?.action != Intent.ACTION_EDIT) return false
+        // Any app can send this intent: a file:// link could point at TextPad's own private files.
+        val uri = i.data?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT } ?: return false
+        vm.open(uri, asReader = i.action == Intent.ACTION_VIEW)
+        return true
     }
 
     override fun onStop() {

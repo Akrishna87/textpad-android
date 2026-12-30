@@ -3,9 +3,13 @@ package app.textpad.data
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 /** Tiny SharedPreferences-backed store for settings and the recent-files list. */
 class Store(context: Context) {
+    // Notes may be private, so keep the draft out of cloud backups.
+    private val draft = File(context.noBackupFilesDir, "draft.txt")
+
     private val prefs = context.getSharedPreferences("textpad", Context.MODE_PRIVATE)
 
     fun loadSettings(): Settings {
@@ -43,6 +47,19 @@ class Store(context: Context) {
             arr.put(JSONObject().put("uri", it.uri).put("name", it.name).put("at", it.openedAt))
         }
         prefs.edit().putString("recents", arr.toString()).apply()
+    }
+
+    /** Text that has no file yet, kept so it survives Android killing the app in the background. */
+    fun loadDraft(): String? = try {
+        if (draft.exists()) draft.readText() else null
+    } catch (e: Exception) {
+        null
+    }
+
+    fun saveDraft(text: String) = draft.writeText(text)
+
+    fun deleteDraft() {
+        draft.delete()
     }
 
     private inline fun <reified T : Enum<T>> enumOr(name: String?, default: T): T =

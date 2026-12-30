@@ -11,6 +11,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import app.textpad.data.FileTooLargeException
 import app.textpad.data.Files
 import app.textpad.data.RecentFile
 import app.textpad.data.Settings
@@ -18,11 +19,18 @@ import app.textpad.data.Store
 import app.textpad.data.findAll
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.IOException
+import java.nio.charset.Charset
+
+private const val MAX_UNDO_CHARS = 10_000_000
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val store = Store(app)
@@ -64,6 +72,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val canRedo: Boolean get() = historyVersion >= 0 && redoStack.isNotEmpty()
 
     private var saveJob: Job? = null
+    private var charset: Charset = Charsets.UTF_8
+    /** One write at a time, so an older save can never land on top of a newer one. */
+    private val writeLock = Mutex()
+    /** True when this window owns the draft on disk. */
+    private var hasDraft = false
 
     // ---------------------------------------------------------------- settings / recents
 
@@ -73,13 +86,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeRecent(r: RecentFile) {
-        recents = recents.filterNot { it.uri == r.uri }
+        recents = store.loadRecents().filterNot { it.uri == r.uri }
         store.saveRecents(recents)
     }
 
     private fun touchRecent(uri: Uri, name: String) {
         recents = (listOf(RecentFile(uri.toString(), name, System.currentTimeMillis())) +
-            recents.filterNot { it.uri == uri.toString() }).take(30)
+            store.loadRecents().filterNot { it.uri == uri.toString() }).take(30)
         store.saveRecents(recents)
     }
 
@@ -93,16 +106,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun open(uri: Uri, asReader: Boolean = false) {
         viewModelScope.launch {
             // Don't lose edits to the document we're leaving.
-            if (inEditor && this@MainViewModel.uri != null && dirty && !saveFailed) save()
+            if (!saveBeforeLeaving()) {
+                _messages.tryEmit("Save or discard this note first")
+                return@launch
+            }
             try {
-                val text = withContext(Dispatchers.IO) { Files.read(cr, uri) }
+                val (text, cs) = withContext(Dispatchers.IO) { Files.read(cr, uri) }
                 val n = withContext(Dispatchers.IO) { Files.displayName(cr, uri) }
                 Files.persist(cr, uri)
                 reset(uri, n, text)
+                charset = cs
                 readerMode = asReader
                 touchRecent(uri, n)
+            } catch (e: FileTooLargeException) {
+                _messages.tryEmit("That file is too large to open (limit 10 MB)")
             } catch (e: Exception) {
-                recents = recents.filterNot { it.uri == uri.toString() }
+                recents = store.loadRecents().filterNot { it.uri == uri.toString() }
                 store.saveRecents(recents)
                 _messages.tryEmit("Couldn't open that file")
             }
@@ -113,6 +132,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         saveJob?.cancel()
         this.uri = uri
         this.name = name
+        charset = Charsets.UTF_8
         value = TextFieldValue(text)
         savedText = text
         saveFailed = false
@@ -123,16 +143,41 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun close() {
         viewModelScope.launch {
-            if (uri != null && dirty && !saveFailed) save()
+            // If the save failed, stay in the editor so the text isn't lost.
+            if (!saveBeforeLeaving()) return@launch
             inEditor = false
             findOpen = false
+            dropDraft()
         }
+    }
+
+    /** Returns false if the current document still has edits that couldn't be saved. */
+    private suspend fun saveBeforeLeaving(): Boolean {
+        while (inEditor && dirty) {
+            if (needsSaveAs || !save()) return false
+        }
+        return true
     }
 
     fun discardAndClose() {
         saveJob?.cancel()
         inEditor = false
         findOpen = false
+        dropDraft()
+    }
+
+    /** Brings back a note that was never saved to a file before Android stopped the app. */
+    fun restoreDraft() {
+        if (inEditor) return
+        val text = store.loadDraft() ?: return
+        newDocument()
+        value = TextFieldValue(text)
+        hasDraft = true
+    }
+
+    private fun dropDraft() {
+        if (hasDraft) store.deleteDraft()
+        hasDraft = false
     }
 
     // ---------------------------------------------------------------- editing
@@ -154,7 +199,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun pushUndo(text: String) {
         undoStack.addLast(text)
-        if (undoStack.size > 200) undoStack.removeFirst()
+        // Each step is a full copy of the text, so large files get fewer steps.
+        while (undoStack.size > 1 && (undoStack.size > 200 || undoStack.sumOf { it.length } > MAX_UNDO_CHARS)) {
+            undoStack.removeFirst()
+        }
     }
 
     /** Programmatic edit (replace) that always becomes its own undo step. */
@@ -206,20 +254,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Called when the app goes to the background. */
     fun flushSave() {
-        if (inEditor && uri != null && dirty && !saveFailed) viewModelScope.launch { save() }
+        if (!inEditor) return
+        if (!dirty) return dropDraft()
+        if (!needsSaveAs) {
+            viewModelScope.launch { save() }
+        } else {
+            try {
+                store.saveDraft(value.text)
+                hasDraft = true
+            } catch (e: IOException) {
+                // Storage full: the note is still in memory.
+            }
+        }
     }
 
-    private suspend fun save(): Boolean {
-        val u = uri ?: return false
-        val text = value.text
-        return try {
-            withContext(Dispatchers.IO) { Files.write(cr, u, text) }
-            savedText = text
-            true
-        } catch (e: Exception) {
-            saveFailed = true
-            _messages.tryEmit("Can't write to this file — use Save as")
-            false
+    // NonCancellable: more typing or closing the window must not abandon a half-finished write.
+    private suspend fun save(): Boolean = withContext(NonCancellable) {
+        writeLock.withLock {
+            val u = uri ?: return@withLock false
+            val text = value.text
+            val cs = charset
+            try {
+                val used = withContext(Dispatchers.IO) { Files.write(cr, u, text, cs) }
+                if (uri == u) { savedText = text; charset = used }
+                true
+            } catch (e: Exception) {
+                if (uri == u) saveFailed = true
+                _messages.tryEmit("Can't write to this file — use Save as")
+                false
+            }
         }
     }
 
@@ -227,10 +290,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val text = value.text
             try {
-                withContext(Dispatchers.IO) { Files.write(cr, target, text) }
+                writeLock.withLock {
+                    withContext(Dispatchers.IO) { Files.write(cr, target, text, Charsets.UTF_8) }
+                }
                 Files.persist(cr, target)
                 val n = withContext(Dispatchers.IO) { Files.displayName(cr, target) }
                 uri = target; name = n; savedText = text; saveFailed = false
+                charset = Charsets.UTF_8
+                dropDraft()
                 touchRecent(target, n)
                 _messages.tryEmit("Saved as $n")
                 onDone()
@@ -289,7 +356,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun replaceAll() {
         val q = findQuery
         if (q.isEmpty()) return
-        val count = findAll(value.text, q, matchCase).size
+        val count = findAll(value.text, q, matchCase, Int.MAX_VALUE).size
         if (count == 0) return
         commit(value.text.replace(q, replaceText, ignoreCase = !matchCase), TextRange(0))
         currentMatch = -1
