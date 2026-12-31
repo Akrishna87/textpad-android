@@ -12,6 +12,7 @@ PY
 adb shell input tap $(cat xy); sleep 2; }
 start(){ adb shell am start -W -n $P/.MainActivity; sleep 4; }
 check(){ dump; grep -q "$1" d.xml || { cat d.xml; adb logcat -d -t 200 AndroidRuntime:E '*:S'; exit 1; }; echo "FOUND $1"; }
+trap 'adb logcat -d -t 100 *:E | tail -60' ERR
 adb install v2.apk; start
 tap New; tap "Start writing…"; adb shell input text 'keepme123'; sleep 1; check keepme123
 adb shell input keyevent HOME; sleep 3
