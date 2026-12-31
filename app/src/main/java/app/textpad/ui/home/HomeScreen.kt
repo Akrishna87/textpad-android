@@ -87,7 +87,8 @@ fun HomeScreen(
                 }
                 ExtendedFloatingActionButton(
                     onClick = onNew,
-                    icon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                    // The button hides its text from screen readers, so the icon carries the label.
+                    icon = { Icon(Icons.Rounded.Add, contentDescription = "New") },
                     text = { Text("New") },
                 )
             }
