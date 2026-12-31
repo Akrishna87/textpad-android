@@ -16,8 +16,22 @@ android {
         versionName = "1.0.1"
     }
 
+    signingConfigs {
+        // The key is committed locked; only GitHub's RELEASE_KEY_PASSWORD secret opens it. See README, Signing.
+        System.getenv("RELEASE_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }?.let { password ->
+            create("release") {
+                storeFile = rootProject.file("signing/release.p12")
+                storeType = "pkcs12"
+                storePassword = password
+                keyAlias = "textpad"
+                keyPassword = password
+            }
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("release")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")

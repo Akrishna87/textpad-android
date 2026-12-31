@@ -15,8 +15,18 @@ jobs:
           distribution: temurin
           java-version: 17
       - uses: gradle/actions/setup-gradle@v4
-      - run: ./gradlew testDebugUnitTest assembleDebug
+      - name: Test and build
+        id: build
+        env:
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          # Until the key is set up, and in pull requests from forks, only a debug APK can be made.
+          type=debug
+          if [ -e signing/release.p12 ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then type=release; fi
+          [ $type = release ] || echo "::warning::No signing key, so this debug APK can't update an installed copy. See README, Signing."
+          echo "type=$type" >> "$GITHUB_OUTPUT"
+          ./gradlew testDebugUnitTest "assemble${type^}"
       - uses: actions/upload-artifact@v4
         with:
-          name: textpad-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: textpad-${{ steps.build.outputs.type }}-apk
+          path: app/build/outputs/apk/${{ steps.build.outputs.type }}/*.apk
